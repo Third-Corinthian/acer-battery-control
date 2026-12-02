@@ -20,6 +20,11 @@ namespace AcerBatteryControl
         readonly IBatteryHardware hardware;
         readonly Action<int> delay;
         readonly Func<long> milliseconds;
+        readonly Func<DateTime> utcNow;
+        bool stabilitySavePending;
+        int stabilitySaveErrors;
+        int lastPeriodicMinutes;
+        long? mismatchRequestedAt;
         long? lastValidSafetyAt;
         long? missingSafetySince;
         bool fastCalibrationPoll, criticalSuspended;
@@ -29,11 +34,11 @@ namespace AcerBatteryControl
 
         HealthStatus hw;
         bool hwValidNow;
-        DateTime hwAt = DateTime.MinValue;
+        long? hwAt;
+        long hwAttemptAt;
 
         Telemetry tel;
-        DateTime telAt = DateTime.MinValue;
-        DateTime fwSensorsAt = DateTime.MinValue;
+        long? telAt, fwSensorsAt;
         double? lastTemp;
         int? lastFwVoltage;
         int? lastFwCurrent;
@@ -50,6 +55,7 @@ namespace AcerBatteryControl
         int inconsistentStreak;
         volatile bool stopping;
         public event Action WorkRequested;
+        public event Action<int, string> EarlierCheckRequested;
 
         void CheckRunning()
         {
@@ -68,18 +74,24 @@ namespace AcerBatteryControl
         }
 
         internal Engine(Config config, IBatteryHardware device, CalibrationGuards protection, Action<int> wait)
-            : this(config, device, protection, wait,
-                delegate { return (long)(System.Diagnostics.Stopwatch.GetTimestamp() * (1000.0 / System.Diagnostics.Stopwatch.Frequency)); })
+            : this(config, device, protection, wait, Util.MonotonicMilliseconds)
         {
         }
 
         internal Engine(Config config, IBatteryHardware device, CalibrationGuards protection, Action<int> wait, Func<long> clock)
+            : this(config, device, protection, wait, clock, delegate { return DateTime.UtcNow; })
+        {
+        }
+
+        internal Engine(Config config, IBatteryHardware device, CalibrationGuards protection, Action<int> wait,
+            Func<long> clock, Func<DateTime> utcClock)
         {
             cfg = config;
             hardware = device;
             guards = protection;
             delay = wait;
             milliseconds = clock;
+            utcNow = utcClock;
         }
 
         public bool IsCalibrating
@@ -111,6 +123,60 @@ namespace AcerBatteryControl
                     try { cfg.Save(); Log.Write("[service] WARNING: invalid journal (" + why + "), recovery state unknown"); }
                     catch (Exception ex) { Log.Write("[service] cannot rewrite config.ini: " + ex.Message); }
                 }
+                MaintainStability(utcNow());
+            }
+        }
+
+        void ResetStability(DateTime now, string reason)
+        {
+            cfg.StableSinceUtc = now;
+            cfg.InvalidStableSince = false;
+            stabilitySavePending = true;
+            Log.Write("[service] stability clock reset: " + reason);
+        }
+
+        void SaveConfig()
+        {
+            cfg.Save();
+            stabilitySavePending = false;
+            stabilitySaveErrors = 0;
+        }
+
+        void MaintainStability(DateTime now)
+        {
+            if (!cfg.StableSinceUtc.HasValue)
+                ResetStability(now, cfg.InvalidStableSince ? "invalid stable_since_utc" : "missing stable_since_utc");
+            else if (cfg.StableSinceUtc.Value > now) ResetStability(now, "stable_since_utc is in the future");
+            if (!stabilitySavePending) return;
+            try { SaveConfig(); }
+            catch (Exception ex)
+            {
+                stabilitySaveErrors++;
+                if (stabilitySaveErrors == 1 || stabilitySaveErrors % 10 == 0)
+                    Log.Write("[service] cannot save stability clock: " + ex.Message);
+            }
+        }
+
+        TimeSpan StableDuration(DateTime now)
+        {
+            return cfg.StableSinceUtc.HasValue && cfg.StableSinceUtc.Value <= now
+                ? now - cfg.StableSinceUtc.Value : TimeSpan.Zero;
+        }
+
+        public int PeriodicMinutes()
+        {
+            lock (sync)
+            {
+                DateTime now = utcNow();
+                MaintainStability(now);
+                TimeSpan stable = StableDuration(now);
+                int minutes = PeriodicCheck.Minutes(stable);
+                if (minutes != lastPeriodicMinutes)
+                {
+                    Log.Write("[service] periodic check " + PeriodicCheck.Describe(minutes, stable.Days));
+                    lastPeriodicMinutes = minutes;
+                }
+                return minutes;
             }
         }
 
@@ -138,6 +204,7 @@ namespace AcerBatteryControl
                 try
                 {
                     CheckRunning();
+                    MaintainStability(utcNow());
                     // Sample independently of firmware success and of STATUS/display caches.
                     Telemetry safety = cfg.Calibrating ? ReadSafetyTelemetry() : null;
                     if (!cfg.Calibrating) guards.Release(cfg);
@@ -152,6 +219,7 @@ namespace AcerBatteryControl
                         if (!b.Valid) return Invalid(origin, b);
                         if (!Coherent(a, b))
                         {
+                            hwValidNow = false;
                             floorReadings = 0;
                             inconsistentStreak++;
                             if (inconsistentStreak == 1 || inconsistentStreak % 10 == 0)
@@ -221,7 +289,7 @@ namespace AcerBatteryControl
             HealthStatus after = hardware.GetStatus();
             if (after.Valid) SetHw(after);
             else hwValidNow = false;
-            if (!after.Valid || after.HealthOn != on)
+            if (!after.Valid || !after.HealthSupported || after.HealthOn != on)
                 throw new AcerException("The firmware did not apply the command (uReturn=" + ret + ").");
             Log.Write(string.Format("[{0}] 80% limit: {1} -> {2} (uReturn={3})",
                 origin, Util.OnOff(before), Util.OnOff(after.HealthOn), ret));
@@ -231,6 +299,9 @@ namespace AcerBatteryControl
                 corrections.RemoveAll(delegate(DateTime d) { return d < DateTime.Now.AddHours(-24); });
                 corrections.Add(DateTime.Now);
                 RaiseEvent("80% limit " + (on ? "re-enabled" : "disabled") + " automatically (" + origin + ").");
+                DateTime now = utcNow();
+                ResetStability(now, "confirmed firmware limit correction (" + origin + ")");
+                MaintainStability(now);
             }
         }
 
@@ -240,7 +311,8 @@ namespace AcerBatteryControl
             {
                 cfg.Calibrating = false;
                 ResetSafety();
-                try { cfg.Save(); }
+                ResetStability(utcNow(), "calibration ended");
+                try { SaveConfig(); }
                 finally { guards.Release(cfg); }
                 Log.Write("[" + origin + "] calibration no longer active in firmware (completed or stopped): resuming limit control");
                 RaiseEvent("Calibration ended. 80% limit control resumed.");
@@ -330,9 +402,9 @@ namespace AcerBatteryControl
                 if (!a.CalibSupported) throw new AcerException("The firmware does not support calibration.");
                 try
                 {
+                    SyncCalibration(a, "manual");
                     if (a.CalibOn)
                     {
-                        SyncCalibration(a, "manual");
                         guards.Acquire(cfg);
                         MonitorCalibration(ReadSafetyTelemetry());
                         return "Calibration already in progress.";
@@ -390,7 +462,8 @@ namespace AcerBatteryControl
                 bool was = cfg.Calibrating;
                 cfg.Calibrating = false;
                 ResetSafety();
-                try { cfg.Save(); }
+                if (was || a.CalibOn) ResetStability(utcNow(), "calibration stopped");
+                try { SaveConfig(); }
                 catch
                 {
                     if (safetyFloor)
@@ -495,7 +568,7 @@ namespace AcerBatteryControl
         {
             hw = h;
             hwValidNow = true;
-            hwAt = DateTime.UtcNow;
+            hwAt = hwAttemptAt = milliseconds();
         }
 
         void SetError(string e)
@@ -509,13 +582,23 @@ namespace AcerBatteryControl
             eventText = text;
         }
 
-        Telemetry ReadTelemetry(bool force)
+        Telemetry ReadTelemetry(bool force, bool cachedFirmware = false)
         {
-            if (!force && tel != null && (DateTime.UtcNow - telAt).TotalSeconds < 3) return tel;
-            CheckRunning(); // no new native calls while stopping
-            Telemetry t = hardware.ReadStandard();
+            if (force || !telAt.HasValue || milliseconds() - telAt.Value >= 3000)
+            {
+                CheckRunning();
+                Telemetry t = hardware.ReadStandard();
+                if (cfg.Calibrating && lastAc == true && t.OnAC == false)
+                {
+                    Log.Write("[calibration] WARNING: AC adapter disconnected during calibration");
+                    RaiseEvent("WARNING: AC adapter disconnected during calibration. Reconnect it.");
+                }
+                if (t.OnAC.HasValue) lastAc = t.OnAC;
+                tel = t;
+                telAt = milliseconds();
+            }
 
-            if (force || (DateTime.UtcNow - fwSensorsAt).TotalSeconds >= 15)
+            if (!cachedFirmware && (force || !fwSensorsAt.HasValue || milliseconds() - fwSensorsAt.Value >= 15000))
             {
                 CheckRunning();
                 Telemetry fw = new Telemetry();
@@ -523,23 +606,9 @@ namespace AcerBatteryControl
                 lastTemp = fw.TempC;
                 lastFwVoltage = fw.VoltageMv;
                 lastFwCurrent = fw.CurrentMa;
-                fwSensorsAt = DateTime.UtcNow;
+                fwSensorsAt = milliseconds();
             }
-            t.TempC = lastTemp;
-            if (lastFwVoltage.HasValue) t.VoltageMv = lastFwVoltage;
-            if (lastFwCurrent.HasValue) t.CurrentMa = lastFwCurrent;
-            else if (t.RateMw.HasValue && t.VoltageMv.HasValue && t.VoltageMv.Value > 0)
-                t.CurrentMa = (int)Math.Round(t.RateMw.Value * 1000.0 / t.VoltageMv.Value);
-
-            if (cfg.Calibrating && lastAc == true && t.OnAC == false)
-            {
-                Log.Write("[calibration] WARNING: AC adapter disconnected during calibration");
-                RaiseEvent("WARNING: AC adapter disconnected during calibration. Reconnect it.");
-            }
-            if (t.OnAC.HasValue) lastAc = t.OnAC;
-            tel = t;
-            telAt = DateTime.UtcNow;
-            return t;
+            return tel;
         }
 
         void RefreshConflicts()
@@ -574,28 +643,40 @@ namespace AcerBatteryControl
             return v.HasValue ? (v.Value ? "1" : "0") : "";
         }
 
-        public string Snapshot()
+        void CheckLiveMismatch(HealthStatus h)
+        {
+            if (!h.HealthSupported || cfg.Calibrating || h.CalibOn || h.HealthOn == cfg.LimitDesired) return;
+            long now = milliseconds();
+            if (mismatchRequestedAt.HasValue && now - mismatchRequestedAt.Value < PeriodicCheck.MismatchThrottleSeconds * 1000) return;
+            Action<int, string> request = EarlierCheckRequested;
+            if (request == null) return;
+            mismatchRequestedAt = now;
+            request(PeriodicCheck.MismatchDelaySeconds, "status");
+        }
+
+        public string Snapshot(bool cachedFirmware = false)
         {
             lock (sync)
             {
                 CheckRunning();
-                if (hw == null || (DateTime.UtcNow - hwAt).TotalSeconds > 10)
+                if (!cachedFirmware && (hw == null || milliseconds() - hwAttemptAt > 10000))
                 {
                     try
                     {
                         HealthStatus h = hardware.GetStatus();
                         if (h.Valid) SetHw(h);
-                        else { hwValidNow = false; hwAt = DateTime.UtcNow; }
+                        else { hwValidNow = false; hwAttemptAt = milliseconds(); }
                     }
                     catch (Exception ex)
                     {
                         hwValidNow = false;
-                        hwAt = DateTime.UtcNow;
+                        hwAttemptAt = milliseconds();
                         SetError(ex.Message);
                     }
                 }
+                if (!cachedFirmware && hwValidNow) CheckLiveMismatch(hw);
                 Telemetry t;
-                try { t = ReadTelemetry(false); }
+                try { t = ReadTelemetry(false, cachedFirmware); }
                 catch { t = tel ?? new Telemetry(); }
                 if (!stopping) RefreshConflicts();
 
@@ -606,6 +687,10 @@ namespace AcerBatteryControl
                 Action<string, string> kv = delegate(string k, string v) { sb.Append(k).Append('=').Append(v ?? "").Append('\n'); };
                 kv("version", Paths.Version);
                 kv("fw_valid", hwValidNow && hw != null ? "1" : "0");
+                kv("fw_age_s", hwAt.HasValue ? ((milliseconds() - hwAt.Value) / 1000).ToString(Util.Inv) : "");
+                TimeSpan stable = StableDuration(utcNow());
+                kv("periodic_minutes", PeriodicCheck.Minutes(stable).ToString(Util.Inv));
+                kv("stable_days", stable.Days.ToString(Util.Inv));
                 if (hw != null)
                 {
                     kv("health_supported", hw.HealthSupported ? "1" : "0");
@@ -623,9 +708,13 @@ namespace AcerBatteryControl
                 kv("charging", Bo(t.Charging));
                 kv("discharging", Bo(t.Discharging));
                 kv("rate_mw", N(t.RateMw));
-                kv("voltage_mv", N(t.VoltageMv));
-                kv("current_ma", N(t.CurrentMa));
-                kv("temp_c", t.TempC.HasValue ? t.TempC.Value.ToString("0.0", Util.Inv) : "");
+                int? voltage = lastFwVoltage ?? t.VoltageMv;
+                int? current = lastFwCurrent ?? t.CurrentMa;
+                if (!lastFwCurrent.HasValue && t.RateMw.HasValue && voltage > 0)
+                    current = (int)Math.Round(t.RateMw.Value * 1000.0 / voltage.Value);
+                kv("voltage_mv", N(voltage));
+                kv("current_ma", N(current));
+                kv("temp_c", lastTemp.HasValue ? lastTemp.Value.ToString("0.0", Util.Inv) : "");
                 kv("remaining_mwh", N(t.RemainingMwh));
                 kv("full_mwh", N(t.FullMwh));
                 kv("design_mwh", N(t.DesignMwh));

@@ -150,15 +150,24 @@ namespace AcerBatteryControl
 
         // ------------------------------------------------------------------ polling
 
+        internal static IpcResult PollStatus(bool panelOpen, Func<string, int, IpcResult> call)
+        {
+            if (panelOpen) return call("STATUS", 2000);
+            IpcResult r = call(Ipc.CachedStatus, 2000);
+            if (r.UnknownCommand) return call("STATUS", 2000);
+            return r;
+        }
+
         public void Poll()
         {
             if (exiting) return;
             if (Interlocked.Exchange(ref polling, 1) == 1) return;
+            bool panelOpen = form != null && form.Visible;
             ThreadPool.QueueUserWorkItem(delegate
             {
                 try
                 {
-                    IpcResult r = Ipc.Call("STATUS", 2000);
+                    IpcResult r = PollStatus(panelOpen, Ipc.Call);
                     string svc = ServiceInfo.State();
                     Post(delegate
                     {
@@ -607,6 +616,8 @@ namespace AcerBatteryControl
             bCal.Text = calibrating ? "Stop calibration" : "Start calibration…";
             footer.Text = "Service v" + r.Get("version") + " · updated at " + DateTime.Now.ToString("HH:mm:ss", Util.It)
                           + " · firmware: " + r.Get("fw_raw");
+            string age = r.Get("fw_age_s");
+            if (age.Length > 0 && age != "0") footer.Text += " (" + age + " s ago)";
         }
 
         protected override void OnFormClosing(FormClosingEventArgs e)

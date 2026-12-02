@@ -62,7 +62,7 @@ namespace AcerBatteryControl
         {
             "Charge", "AC adapter", "Power", "Voltage / current", "Temperature",
             "Capacity", "Cycles", "Battery", "80% limit", "Calibration",
-            "Automatic corrections (24 h)", "Possible conflicts", "Last error"
+            "Automatic corrections (24 h)", "Possible conflicts", "Last error", "Periodic check"
         };
 
         static string G(IpcResult r, string k)
@@ -177,6 +177,8 @@ namespace AcerBatteryControl
             v[10] = corr.HasValue ? corr.Value + (corr.Value > 0 && last.Length > 0 ? ", last at " + last : "") : "—";
             v[11] = string.IsNullOrEmpty(G(r, "conflicts")) ? "none detected" : G(r, "conflicts");
             v[12] = Dash(G(r, "last_error"));
+            int? minutes = I(r, "periodic_minutes"), days = I(r, "stable_days");
+            v[13] = minutes.HasValue && days.HasValue ? PeriodicCheck.Describe(minutes.Value, days.Value) : "—";
             return v;
         }
     }

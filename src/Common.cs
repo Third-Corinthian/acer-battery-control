@@ -19,7 +19,7 @@ namespace AcerBatteryControl
         public const string PipeName = "AcerBatteryControl";
         public const string GuiExeName = "AcerBatteryControl.exe";
         public const string CliExeName = "acerbat.exe";
-        public const string Version = "2.2.0";
+        public const string Version = "2.3.0";
 
         // ACERBAT_DATADIR redirects config and log (tests only: the service does not receive it from the user).
         public static readonly string DataDir = DataDirFromEnv();
@@ -63,6 +63,11 @@ namespace AcerBatteryControl
     {
         public static readonly CultureInfo It = CultureInfo.CurrentCulture;
         public static readonly CultureInfo Inv = CultureInfo.InvariantCulture;
+
+        public static long MonotonicMilliseconds()
+        {
+            return (long)(Stopwatch.GetTimestamp() * (1000.0 / Stopwatch.Frequency));
+        }
 
         public static string ExePath
         {
@@ -211,6 +216,8 @@ namespace AcerBatteryControl
         public bool LimitDesired = true;
         public bool Calibrating = false;
         public DateTime CalibStartedUtc = DateTime.MinValue;
+        public DateTime? StableSinceUtc;
+        public bool InvalidStableSince;
         public int SavedLidAction = -1;     // -1 = no saved value
         public string SavedLidScheme = "";
         public int SavedCritAction = -1;
@@ -237,6 +244,13 @@ namespace AcerBatteryControl
                     {
                         case "limit": c.LimitDesired = v.ToLowerInvariant() != "off"; break;
                         case "calibrating": c.Calibrating = v == "1"; break;
+                        case "stable_since_utc":
+                            DateTime since;
+                            string[] utcFormats = { "yyyy-MM-dd'T'HH:mm:ss.FFFFFFF'Z'", "yyyy-MM-dd'T'HH:mm:ss.FFFFFFF'+00:00'" };
+                            c.StableSinceUtc = DateTime.TryParseExact(v, utcFormats, Util.Inv,
+                                DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out since) ? (DateTime?)since : null;
+                            c.InvalidStableSince = !c.StableSinceUtc.HasValue;
+                            break;
                         case "calib_started_utc":
                             DateTime d;
                             if (DateTime.TryParse(v, Util.Inv, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out d))
@@ -325,6 +339,7 @@ namespace AcerBatteryControl
             StringBuilder sb = new StringBuilder();
             sb.AppendLine("# Acer Battery Control - managed by the service, edit with the app or acerbat.exe");
             sb.AppendLine("limit=" + Util.OnOff(LimitDesired));
+            if (StableSinceUtc.HasValue) sb.AppendLine("stable_since_utc=" + StableSinceUtc.Value.ToString("o", Util.Inv));
             sb.AppendLine("calibrating=" + (Calibrating ? "1" : "0"));
             sb.AppendLine("calib_started_utc=" + (CalibStartedUtc == DateTime.MinValue ? "" : CalibStartedUtc.ToString("o", Util.Inv)));
             sb.AppendLine("saved_lid_action=" + SavedLidAction.ToString(Util.Inv));
@@ -344,6 +359,7 @@ namespace AcerBatteryControl
     {
         public bool Ok;
         public bool Unreachable;
+        public bool UnknownCommand;
         public string Message = "";
         public string Body = "";
         public Dictionary<string, string> Data = new Dictionary<string, string>();
@@ -358,6 +374,8 @@ namespace AcerBatteryControl
     // Protocol: one command line from the client, response "OK"/"ERR <msg>" + body, then close.
     static class Ipc
     {
+        public const string CachedStatus = "STATUS CACHED";
+
         public static string ReadLine(Stream s, int max)
         {
             return ReadLine(delegate { return s.ReadByte(); }, max);
@@ -433,7 +451,6 @@ namespace AcerBatteryControl
         // send the command only if the process that opened the pipe is the service.
         internal static IpcResult Call(string command, int connectTimeoutMs, string pipeName, int operationTimeoutMs, Func<uint?> expectedServer)
         {
-            IpcResult res = new IpcResult();
             string raw;
             try
             {
@@ -454,11 +471,17 @@ namespace AcerBatteryControl
             }
             catch (Exception ex)
             {
-                res.Unreachable = true;
-                res.Message = "Service unreachable (" + ex.Message + ")";
-                return res;
+                return new IpcResult { Unreachable = true, Message = "Service unreachable (" + ex.Message + ")" };
             }
 
+            return ParseResponse(command, raw);
+        }
+
+        internal static IpcResult ParseResponse(string command, string raw)
+        {
+            var res = new IpcResult();
+            // Older services close after this exact error without terminating the header.
+            if (command == CachedStatus && raw == "ERR Unknown command: " + CachedStatus) raw += "\n";
             raw = raw.Replace("\r", "");
             int nl = raw.IndexOf('\n');
             if (nl < 0)
@@ -466,14 +489,15 @@ namespace AcerBatteryControl
                 res.Message = "Incomplete IPC response: check the status before repeating the command.";
                 return res;
             }
-            string head = nl < 0 ? raw : raw.Substring(0, nl);
-            res.Body = nl < 0 ? "" : raw.Substring(nl + 1);
+            string head = raw.Substring(0, nl);
+            res.Body = raw.Substring(nl + 1);
             if (head == "OK")
             {
                 res.Ok = true;
             }
             else
             {
+                res.UnknownCommand = head == "ERR Unknown command: " + command;
                 res.Message = head.StartsWith("ERR ") ? head.Substring(4) : head;
                 return res;
             }

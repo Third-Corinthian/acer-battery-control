@@ -10,7 +10,7 @@ command controls everything from the command line.
 ![Charge limit](https://img.shields.io/badge/charge%20limit-tested-2EA043)
 ![Calibration](https://img.shields.io/badge/calibration-tested-2EA043)
 
-**[⬇ Download AcerBatteryControl-2.2.0.zip](https://github.com/Third-Corinthian/acer-battery-control/releases/download/v2.2.0/AcerBatteryControl-2.2.0.zip)**
+**[⬇ Download AcerBatteryControl-2.3.0.zip](https://github.com/Third-Corinthian/acer-battery-control/releases/download/v2.3.0/AcerBatteryControl-2.3.0.zip)**
 (about 110 KB, no installer framework, no dependencies) · [all releases](https://github.com/Third-Corinthian/acer-battery-control/releases)
 
 > [!WARNING]
@@ -18,10 +18,10 @@ command controls everything from the command line.
 > study it, adapt it or use it. It writes to the battery firmware and changes power settings, and it comes with
 > no warranty and no promise of support. Read the [disclaimer](#disclaimer) before installing.
 >
-> **Status.** Version 2.2.0 passes automated tests in simulated mode. On a Nitro 5 AN515-55 the charge limit
+> **Status.** Version 2.3.0 passes automated tests in simulated mode. On a Nitro 5 AN515-55 the charge limit
 > works: charging stops at 80%, and every on/off switch is confirmed by the firmware. Battery calibration has been
-> run too: the battery gauge was recalibrated and the limit came back on by itself afterwards. The new critical-action
-> guard and automatic safety stop still need hardware validation: see [Calibration](#calibration).
+> run too: the battery gauge was recalibrated and the limit came back on by itself afterwards. The adaptive checks,
+> critical-action guard and automatic safety stop still need hardware validation. See [Testing](docs/TESTING.md).
 
 ## Contents
 
@@ -65,8 +65,8 @@ keeps the desired state on its own and re-applies it whenever something changes 
 
 ## Features
 
-- **Persistent 80% limit**: checked at startup, on resume from sleep, on power source changes and every
-  30 minutes. It writes only after two consistent firmware reads and verifies by reading back.
+- **Persistent 80% limit** with checks at startup, on resume and on power source changes. Routine checks range
+  from every 30 minutes to every 3 hours as the limit stays stable. Each write requires two consistent reads and readback.
 - **Calibration**, started by hand after a clear warning, with automatic sleep blocked, AC lid and critical-battery
   actions guarded, and an automatic low-charge safety stop. Original power settings are journaled for recovery.
 - **Telemetry**: charge, power, voltage and current, temperature, capacity and health, cycle count, conflicts
@@ -124,7 +124,7 @@ the next person.
 ## Installation
 
 1. Download `AcerBatteryControl-<version>.zip` from the [Releases](https://github.com/Third-Corinthian/acer-battery-control/releases)
-   page and, if you like, compare its hash with `SHA256SUMS.txt` (`Get-FileHash .\AcerBatteryControl-2.2.0.zip`).
+   page and, if you like, compare its hash with `SHA256SUMS.txt` (`Get-FileHash .\AcerBatteryControl-2.3.0.zip`).
 2. Extract the zip to any folder.
 3. Optional but recommended: from an **administrator** prompt in that folder run `acerbat probe`.
    It should print `BatteryControl found.` and `80% limit   supported: True`.
@@ -189,8 +189,24 @@ acerbat uninstall --force      remove even with a lost recovery journal (adminis
 | Service start | after 20 s, 2, 5 and 10 minutes (catches whatever resets the limit after sign-in) |
 | Resume from sleep or hibernation | after 20 s |
 | Power source change | after 5 s |
-| Steady state | every 30 minutes |
-| Calibration in progress or firmware not ready | every 60 s |
+| Panel or CLI status shows a limit mismatch | check requested within 5 s, at most once per minute |
+| Firmware not ready or error | retry after 60 s while retries are active |
+| Calibration in progress | every 60 s, or 15 s at low or unknown charge or at the fallback floor |
+| Stable for less than 3 days | every 30 minutes |
+| 3 to under 4 days | every 45 minutes |
+| 4 to under 5 days | every 60 minutes |
+| 5 to under 6 days | every 90 minutes |
+| 6 to under 7 days | every 120 minutes |
+| 7 days or more | every 180 minutes |
+
+The service remembers when the observation period began, including across restarts. A fresh install or an
+upgrade from 2.2.0 or earlier starts at 30 minutes. A confirmed automatic correction, the end of calibration,
+or a missing, invalid or future timestamp starts a new period. Changing the desired limit preserves the clock.
+
+The icon updates charge and AC information every 15 seconds using Windows telemetry and the last known firmware
+state. Opening the panel or running `acerbat status` requests live data and shows the current **Periodic check**
+interval. If a valid reading shows a mismatch outside calibration, the service brings the next enforcement
+check forward. With the panel closed, a silent firmware change can first appear at the next event or periodic check.
 
 - The firmware is written only when its state really differs from the desired one, confirmed by **two
   consistent reads**: concurrent WMI calls to the Acer firmware can return wrong values.

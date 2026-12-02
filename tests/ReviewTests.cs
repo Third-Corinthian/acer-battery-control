@@ -12,7 +12,7 @@ using System.Security.AccessControl;
 using System.Security.Principal;
 using AcerBatteryControl;
 
-static class ReviewTests
+static partial class ReviewTests
 {
     static int fails;
     static void Check(string name, bool ok)
@@ -23,7 +23,8 @@ static class ReviewTests
     sealed class FakeConfig : Config
     {
         public bool FailSave;
-        public override void Save() { if (FailSave) throw new IOException("simulated save failed"); }
+        public int Saves;
+        public override void Save() { if (FailSave) throw new IOException("simulated save failed"); Saves++; }
     }
     sealed class FakeGuards : CalibrationGuards
     {
@@ -39,6 +40,7 @@ static class ReviewTests
         public readonly Queue<HealthStatus> Reads = new Queue<HealthStatus>();
         public readonly List<byte> Writes = new List<byte>();
         public int ReadCount, ReadsAtWrite;
+        public int SensorReads, StandardReads;
         public HealthStatus Current = Status(true, false);
         public Func<HealthStatus> Read;
         public HealthStatus GetStatus()
@@ -54,8 +56,8 @@ static class ReviewTests
             Current = Status(mask == 1 ? on : Current.HealthOn, mask == 2 ? on : Current.CalibOn);
             return 0;
         }
-        public Telemetry ReadStandard() { return new Telemetry { OnAC = true }; }
-        public void ReadFirmwareSensors(Telemetry t) { }
+        public Telemetry ReadStandard() { StandardReads++; return new Telemetry { OnAC = true, VoltageMv = 15000 }; }
+        public void ReadFirmwareSensors(Telemetry t) { t.TempC = 24.5; Interlocked.Increment(ref SensorReads); }
     }
     static HealthStatus Status(bool health, bool calib)
     {
@@ -263,6 +265,9 @@ static class ReviewTests
         server.Start();
         try
         {
+            var cached = Ipc.Call("STATUS CACHED", 2000, name, 3000);
+            Check("isolated pipe: cached status before first check", cached.Ok && cached.Get("fw_valid") == "0"
+                && cached.Get("fw_age_s") == "" && hw.ReadCount == 0 && hw.SensorReads == 0);
             var response = Ipc.Call("LIMIT ON", 2000, name, 3000);
             if (!response.Ok) Console.WriteLine("Isolated pipe diagnostics: " + response.Message + " | " + Log.Tail(3));
             Check("real isolated pipe: simulated command and response", response.Ok && hw.Writes.Count == 1);
@@ -448,6 +453,7 @@ static class ReviewTests
     public static int Run()
     {
         HardeningTests();
+        AdaptiveTests();
         FirmwareTests();
         RecoveryTests();
         fails += CalibrationTests.Run();

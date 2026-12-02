@@ -8,12 +8,43 @@ using System.Threading;
 
 namespace AcerBatteryControl
 {
+    // A live-read check can run before a pending event without consuming its deadline.
+    class CheckDeadlines
+    {
+        long regularAt = long.MaxValue, mismatchAt = long.MaxValue;
+        string regularOrigin;
+
+        public bool Request(long now, int seconds, string origin)
+        {
+            long previous = Math.Min(regularAt, mismatchAt);
+            long due = now + seconds * 1000L;
+            if (origin == "status") mismatchAt = Math.Min(mismatchAt, due);
+            else if (due < regularAt) { regularAt = due; regularOrigin = origin; }
+            return due < previous;
+        }
+
+        public int Delay(long now)
+        {
+            long due = Math.Min(regularAt, mismatchAt);
+            return due == long.MaxValue ? Timeout.Infinite : (int)Math.Max(0, due - now);
+        }
+
+        public string TakeDue(long now)
+        {
+            if (Delay(now) != 0) return null;
+            bool extra = regularAt > now;
+            mismatchAt = long.MaxValue;
+            if (!extra || regularOrigin == "periodic") regularAt = long.MaxValue;
+            return extra ? "status" : regularOrigin;
+        }
+    }
+
     // Windows service (LocalSystem). Check schedule:
     //  startup: after 20 s, 2 min, 5 min, 10 min (catch limit resets after sign-in)
     //  resume from sleep/hibernation: after 20 s
     //  power source change: after 5 s
     //  calibration: 60 s, 15 s at low/unknown charge; firmware not ready: 60 s
-    //  steady state: every 30 min
+    //  steady state: adaptive, based on the persisted stability clock
     class BatteryService : ServiceBase
     {
         static readonly int[] BootOffsets = { 20, 100, 180, 300 };
@@ -23,11 +54,12 @@ namespace AcerBatteryControl
         PipeServer pipe;
         Timer timer;
         readonly object schedLock = new object();
-        DateTime plannedAt = DateTime.MaxValue;
-        string plannedOrigin = "startup";
+        CheckDeadlines deadlines;
+        Action<int, string> requestCheck;
         int bootStep;
         volatile bool stopping;
-        int timerBusy, powerBusy;
+        bool timerBusy;
+        int powerBusy;
 
         public BatteryService()
         {
@@ -41,8 +73,7 @@ namespace AcerBatteryControl
         protected override void OnStart(string[] args)
         {
             stopping = false;
-            bootStep = 0;
-            plannedAt = DateTime.MaxValue;
+            deadlines = new CheckDeadlines();
             // the data folder must be trusted before reading config or writing logs.
             // Create it securely if missing; if a user controls it, the service neither starts nor writes to it.
             string dataNote = null;
@@ -64,10 +95,9 @@ namespace AcerBatteryControl
             {
                 engine.Startup();
                 timer = new Timer(OnTimer, null, Timeout.Infinite, Timeout.Infinite);
-                engine.WorkRequested += delegate { ScheduleIfEarlier(engine.CalibrationPollSeconds, "command"); };
+                StartChecks(engine, ScheduleIfEarlier);
                 pipe = new PipeServer(engine);
                 pipe.Start();
-                ScheduleIfEarlier(BootOffsets[0], BootLabels[0]);
             }
             catch (Exception ex)
             {
@@ -75,6 +105,16 @@ namespace AcerBatteryControl
                 StopAll("startup failed");
                 throw; // SCM must know that startup failed.
             }
+        }
+
+        internal void StartChecks(Engine activeEngine, Action<int, string> schedule)
+        {
+            engine = activeEngine;
+            requestCheck = schedule;
+            bootStep = 0;
+            engine.WorkRequested += delegate { requestCheck(engine.CalibrationPollSeconds, "command"); };
+            engine.EarlierCheckRequested += schedule;
+            requestCheck(BootOffsets[0], BootLabels[0]);
         }
 
         protected override void OnStop()
@@ -94,7 +134,6 @@ namespace AcerBatteryControl
                 stopping = true;
                 AcerWmi.BeginStop();   // power setting restores (powrprof) remain allowed
                 if (engine != null) engine.BeginStop();
-                plannedAt = DateTime.MaxValue;
                 try { if (timer != null) timer.Dispose(); } catch { }
             }
             try { if (pipe != null) pipe.Stop(); } catch { }
@@ -108,7 +147,7 @@ namespace AcerBatteryControl
             if (stopping) return true;
             if (status == PowerBroadcastStatus.ResumeAutomatic || status == PowerBroadcastStatus.ResumeSuspend)
             {
-                ScheduleIfEarlier(20, "resume");
+                requestCheck(20, "resume");
             }
             else if (status == PowerBroadcastStatus.PowerStatusChange)
             {
@@ -119,7 +158,7 @@ namespace AcerBatteryControl
                         catch (Exception ex) { Log.Write("[power] " + ex.Message); }
                         finally { Interlocked.Exchange(ref powerBusy, 0); }
                     });
-                ScheduleIfEarlier(5, "power");
+                requestCheck(5, "power");
             }
             }
             catch (Exception ex) { Log.Write("[power] " + ex.Message); }
@@ -131,46 +170,44 @@ namespace AcerBatteryControl
             lock (schedLock)
             {
                 if (stopping || timer == null) return;
-                DateTime due = DateTime.UtcNow.AddSeconds(seconds);
-                if (due >= plannedAt) return;
-                plannedAt = due;
-                plannedOrigin = origin;
-                try { timer.Change(seconds * 1000, Timeout.Infinite); } catch (ObjectDisposedException) { }
+                long now = Util.MonotonicMilliseconds();
+                bool earlier = deadlines.Request(now, seconds, origin);
+                if (earlier && !timerBusy) timer.Change(deadlines.Delay(now), Timeout.Infinite);
             }
         }
 
         void OnTimer(object state)
         {
-            if (stopping) return;
-            if (Interlocked.CompareExchange(ref timerBusy, 1, 0) != 0)
+            string origin;
+            lock (schedLock)
             {
-                lock (schedLock) plannedAt = DateTime.MaxValue;
-                ScheduleIfEarlier(60, "pending check");
-                return;
+                if (stopping || timerBusy) return;
+                long now = Util.MonotonicMilliseconds();
+                origin = deadlines.TakeDue(now);
+                if (origin == null) { timer.Change(deadlines.Delay(now), Timeout.Infinite); return; }
+                timerBusy = true;
             }
             try
             {
-                Tick();
+                AfterCheck(origin, engine.Enforce(origin));
             }
             catch (Exception ex)
             {
                 Log.Write("[timer] " + ex.Message);
                 ScheduleIfEarlier(60, "timer error");
             }
-            finally { Interlocked.Exchange(ref timerBusy, 0); }
+            finally
+            {
+                lock (schedLock)
+                {
+                    timerBusy = false;
+                    if (!stopping) timer.Change(deadlines.Delay(Util.MonotonicMilliseconds()), Timeout.Infinite);
+                }
+            }
         }
 
-        void Tick()
+        internal void AfterCheck(string origin, bool retry)
         {
-            string origin;
-            lock (schedLock)
-            {
-                origin = plannedOrigin;
-                plannedAt = DateTime.MaxValue;
-            }
-
-            bool retry = engine.Enforce(origin);
-
             int next;
             string label;
             if (retry || engine.IsCalibrating)
@@ -178,7 +215,7 @@ namespace AcerBatteryControl
                 next = engine.IsCalibrating ? engine.CalibrationPollSeconds : CalibrationSafety.PollSeconds;
                 label = retry ? "retry" : "calibration";
             }
-            else if (bootStep < BootOffsets.Length - 1)
+            else if (origin != "status" && bootStep < BootOffsets.Length - 1)
             {
                 bootStep++;
                 next = BootOffsets[bootStep];
@@ -186,10 +223,10 @@ namespace AcerBatteryControl
             }
             else
             {
-                next = 1800;
+                next = engine.PeriodicMinutes() * 60;
                 label = "periodic";
             }
-            ScheduleIfEarlier(next, label);
+            requestCheck(next, label);
         }
     }
 
@@ -324,6 +361,7 @@ namespace AcerBatteryControl
             {
                 string r = (req ?? "").Trim().ToUpperInvariant();
                 if (r == "STATUS") return "OK\n" + engine.Snapshot();
+                if (r == Ipc.CachedStatus) return "OK\n" + engine.Snapshot(true);
                 if (r == "LIMIT ON") return "OK\n" + engine.SetLimit(true);
                 if (r == "LIMIT OFF") return "OK\n" + engine.SetLimit(false);
                 if (r == "CALIBRATE START") return "OK\n" + engine.StartCalibration();

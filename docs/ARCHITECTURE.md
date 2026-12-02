@@ -54,7 +54,11 @@ events directly from SCM through `OnPowerEvent`.
 
 ## Engine: enforcement rules
 
-Desired state: `config.ini`, key `limit=on|off`. Default `on`.
+The desired state is stored in `config.ini` as `limit=on|off`, defaulting to `on`.
+`stable_since_utc` stores the start of the observation period as an invariant ISO 8601 UTC timestamp
+(for example, `2026-12-02T09:30:00.0000000Z`). Startup initializes a missing key on a fresh install or
+an upgrade from 2.2.0 or earlier. An invalid timestamp or one ahead of the UTC clock starts a new period.
+This optional key is independent of the calibration and power recovery journal used by uninstall.
 
 `Engine.Enforce(origin)` works under `lock(sync)`. Manual commands use `ReadConfirmed`: two valid reads
 with consistent state and capabilities, also for calibration start/stop. The limit stays suspended
@@ -87,16 +91,25 @@ Enforcement:
 | `PowerStatusChange` | 5 s (and telemetry immediately) | `power` |
 | Firmware not ready or error | 60 s | `retry` |
 | Calibration in progress | 60 s; 15 s at or below 10%, at the fallback floor, or with invalid telemetry | `calibration` |
-| Steady state | 30 min | `periodic` |
+| Live `STATUS` shows a valid, supported limit mismatch outside calibration | within 5 s, at most once per minute | `status` or an earlier event |
+| Steady state | 30 / 45 / 60 / 90 / 120 / 180 min after 0 / 3 / 4 / 5 / 6 / 7 stable days | `periodic` |
 | IPC command `ENFORCE` | immediately | `manual` |
 
 There is a single one-shot timer, with no concurrent engine callbacks. Exceptions are contained
 at the callback boundary. A manual command requests a check within 60 s; calibration and retry
 take precedence over startup checks. Power events queue at most one job.
 
-`ScheduleIfEarlier` moves it only if the new time is earlier than the one already
-scheduled. `OnTimer` clears `plannedAt` before the enforce, so an event that arrives during execution
-is not overwritten by the periodic rescheduling.
+`PeriodicCheck.Minutes` selects the interval from elapsed UTC time at each steady-state scheduling decision,
+including the first one after a restart. A verified limit correction or a confirmed calibration end or stop
+resets the clock. A direct change to the desired limit preserves it. A redundant stop preserves it too.
+The service logs the reason for each reset and the selected interval on first use and on changes. A failed
+timestamp save is retried during ordinary enforcement, with throttled error logging.
+
+`ScheduleIfEarlier` keeps the earliest ordinary deadline and an optional live-mismatch deadline on the same
+one-shot timer. Both deadlines and the one-minute throttle use monotonic time. An earlier ordinary check
+satisfies both requests. If the live check runs first, a pending event keeps its deadline and the startup
+sequence keeps its place. A pending periodic deadline is recalculated after that check. Requests arriving
+during enforcement are retained and the timer is armed again when the callback finishes.
 
 The close-spaced scans at startup are there to catch whoever resets the limit after logon. The
 corrections in the last 24 hours and the "Possible conflicts" entry (running services
@@ -166,21 +179,25 @@ with "Acer" or "Care Center" in their name) are for diagnosis.
 
 | Command | Response body |
 |---|---|
-| `STATUS` | `key=value` lines (below) |
+| `STATUS` | Live snapshot as `key=value` lines. May schedule enforcement on a limit mismatch |
+| `STATUS CACHED` | Same fields with the last known firmware state and sensor values. Reads Windows telemetry as needed |
 | `LIMIT ON` / `LIMIT OFF` | message. Saves the desired state, applies it immediately if no calibration is in progress |
 | `CALIBRATE START` / `CALIBRATE STOP` | message |
 | `ENFORCE` | message |
 | `LOG <n>` | last n lines of the log (1–2000) |
 
-`STATUS` keys (numbers in invariant culture; booleans `1`/`0`; empty = not available):
+Both status commands return the following keys. Numbers use invariant culture, booleans use `1`/`0`,
+and empty or absent fields indicate unavailable data.
 
 | Key | Content |
 |---|---|
 | `version` | service version |
 | `fw_valid` | last firmware read valid |
+| `fw_age_s` | whole seconds since the last valid firmware state was obtained, empty until the first valid read |
 | `health_supported`, `calib_supported`, `health_on`, `calib_on` | firmware state |
 | `fw_raw` | raw read, for diagnosis |
 | `limit_desired` (`on`/`off`), `calibrating`, `calib_started` (local ISO 8601) | app state |
+| `periodic_minutes`, `stable_days` | steady-state interval for the current timestamp and whole elapsed days of stability |
 | `power_restore_pending` | either lid or critical-action journal still needs restoration; used to block tray service stop |
 | `percent`, `on_ac`, `charging`, `discharging` | charge |
 | `rate_mw` | + charging, − discharging |
@@ -191,8 +208,17 @@ with "Acer" or "Care Center" in their name) are for diagnosis.
 | `event_seq`, `event_text` | increasing counter and text of the last event; warnings start with `WARNING:`. The tray shows a notification when `event_seq` increases |
 | `conflicts` | running Acer or Care Center services |
 
-Cache in `Engine.Snapshot`: firmware state 10 s, Windows telemetry 3 s, firmware sensors (indices 8,
-9 and 0x0A) 15 s, conflicts 120 s. They avoid querying the firmware on every panel poll (every 4 s).
+Live snapshots reuse firmware state for 10 s and firmware sensors (indices 8, 9 and 0x0A) for 15 s.
+Windows telemetry has a separate 3 s cache and conflicts a 120 s cache. Cached polls neither populate nor
+extend the firmware caches. A new service starts with unknown firmware state and empty sensor values.
+
+**LocalSystem impact.** Any authorized interactive pipe client may call `STATUS CACHED`. The command takes
+no arguments. It only reports telemetry and existing state, with zero calls to `BatteryControl`, including
+its sensors. It cannot change the desired limit or power settings, write firmware or request enforcement.
+It shares the existing ACL, worker pool, request and response size limits, and I/O deadlines with `STATUS`.
+Live `STATUS` only queues work when a valid, supported limit differs from the configuration and both the
+firmware and journal report calibration inactive. The timer performs the usual confirmation, write and
+readback under the existing firmware gate. Only a verified correction resets the clock for limit drift.
 
 ## Thread boundaries and WMI
 
@@ -232,7 +258,9 @@ are blocked as well.
 - **`TrayContext`** (ApplicationContext):
   - a hidden `Control` acts as the invoker for `BeginInvoke`; polling runs on the ThreadPool, so the interface
     does not freeze if the service does not respond;
-  - polling every 15 s, every 4 s with the panel open;
+  - polling every 15 s with `STATUS CACHED`, and every 4 s with the panel open using `STATUS`. An explicit
+    unknown-command reply from an older service triggers a single live fallback. This includes the exact 2.2.0
+    reply without a terminating newline. Other errors follow the usual failure handling;
   - the "Service unreachable" warning fires only after 2 consecutive failures;
   - the icon is redrawn only when state, percentage (in 5% steps) or size change
     (taskbar metrics at the current DPI, with a system fallback).

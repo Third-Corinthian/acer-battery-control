@@ -9,8 +9,8 @@ using System.Windows.Forms;
 [assembly: AssemblyTitle("Acer Battery Control")]
 [assembly: AssemblyProduct("Acer Battery Control")]
 [assembly: AssemblyDescription("80% charge limit and battery calibration for Acer laptops, without Acer Care Center")]
-[assembly: AssemblyVersion("2.2.0.0")]
-[assembly: AssemblyFileVersion("2.2.0.0")]
+[assembly: AssemblyVersion("2.3.0.0")]
+[assembly: AssemblyFileVersion("2.3.0.0")]
 [assembly: System.Runtime.Versioning.TargetFramework(".NETFramework,Version=v4.8")]
 
 namespace AcerBatteryControl

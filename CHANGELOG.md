@@ -3,6 +3,22 @@
 All notable changes are recorded here. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.3.0] — 2026-12-02
+
+### Added
+
+- The panel and CLI show the periodic check interval and how long the limit has been stable. The panel also
+  shows the age of the last successful firmware reading.
+- A live status request that detects a limit mismatch outside calibration requests a confirmed check within
+  five seconds. The service accepts at most one such request per minute.
+
+### Changed
+
+- Steady-state checks lengthen from 30 minutes to three hours over seven stable days. The observation period
+  survives restarts and begins again after an automatic correction or the end of calibration.
+- Background icon polls use the read-only `STATUS CACHED` command for firmware state and sensors. The icon
+  continues to update Windows battery telemetry and falls back to `STATUS` with older services.
+
 ## [2.2.0] — 2026-11-18
 
 ### Added
@@ -42,5 +58,6 @@ and versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Protected data folder that rejects links and moves untrusted folders aside.
 - Dry-run mode and `scripts/verify.ps1` for automated verification without hardware access.
 
+[2.3.0]: https://github.com/Third-Corinthian/acer-battery-control/releases/tag/v2.3.0
 [2.2.0]: https://github.com/Third-Corinthian/acer-battery-control/releases/tag/v2.2.0
 [2.1.0]: https://github.com/Third-Corinthian/acer-battery-control/releases/tag/v2.1.0
